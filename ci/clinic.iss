@@ -23,7 +23,7 @@ SolidCompression=yes
 WizardStyle=modern
 CloseApplications=yes
 RestartApplications=no
-ArchitecturesInstallIn64BitMode=x64compatible
+ArchitecturesInstallIn64BitMode=x64
 
 [Tasks]
 Name: "desktopicon"; Description: "Create a &desktop shortcut"; Flags: checkedonce
@@ -37,11 +37,20 @@ Name: "{autodesktop}\Matab Alshifa"; Filename: "{app}\MatabAlshifa.exe"; Tasks: 
 
 [Run]
 Filename: "{app}\MatabAlshifa.exe"; Description: "Start Matab Alshifa now"; Parameters: "--noinstall"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\MatabAlshifa.exe"; Parameters: "--noinstall"; Flags: nowait; Check: AutoLaunch
 
 [UninstallRun]
 Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM MatabAlshifa.exe"; Flags: runhidden
 
 [Code]
+function AutoLaunch: Boolean;
+var i: Integer;
+begin
+  Result := WizardSilent;
+  for i := 1 to ParamCount do
+    if CompareText(ParamStr(i), '/NOLAUNCH') = 0 then Result := False;
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 var R: Integer;
 begin

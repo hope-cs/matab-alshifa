@@ -82,7 +82,7 @@ public class AppNative extends Plugin {
                     WebView wv = getBridge().getWebView();
                     PrintManager pm = (PrintManager) getActivity().getSystemService(Context.PRINT_SERVICE);
                     PrintDocumentAdapter ad = wv.createPrintDocumentAdapter("Nuskha");
-                    pm.print("Nuskha", ad, new PrintAttributes.Builder().build());
+                    pm.print("Nuskha", ad, new PrintAttributes.Builder().setMediaSize(PrintAttributes.MediaSize.ISO_A4).setMinMargins(PrintAttributes.Margins.NO_MARGINS).build());
                     call.resolve();
                 } catch (Exception e) {
                     call.reject("print: " + e);
@@ -153,6 +153,7 @@ public class AppNative extends Plugin {
             String b64 = call.getString("data");
             String name = call.getString("name");
             Intent i = new Intent(Intent.ACTION_SEND);
+            Uri shareUri = null;
             if (b64 != null && b64.length() > 0) {
                 if (name == null || name.length() == 0) name = "nuskha.pdf";
                 byte[] data = Base64.decode(b64, Base64.DEFAULT);
@@ -163,6 +164,7 @@ public class AppNative extends Plugin {
                 o.write(data);
                 o.close();
                 Uri u = FileProvider.getUriForFile(getContext(), getContext().getPackageName() + ".fileprovider", f);
+                shareUri = u;
                 i.setType("application/pdf");
                 i.putExtra(Intent.EXTRA_STREAM, u);
                 i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
@@ -178,6 +180,9 @@ public class AppNative extends Plugin {
                         Intent w = new Intent(i);
                         w.setPackage(pk);
                         w.putExtra("jid", phone + "@s.whatsapp.net");
+                        try { w.setClipData(android.content.ClipData.newRawUri("pdf", shareUri)); } catch (Exception cx) { }
+                        try { getContext().grantUriPermission(pk, shareUri, Intent.FLAG_GRANT_READ_URI_PERMISSION); } catch (Exception gx) { }
+                        w.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
                         getActivity().startActivity(w);
                         call.resolve();
                         return;
@@ -295,9 +300,17 @@ public class AppNative extends Plugin {
     @PluginMethod
     public void installApk(PluginCall call) {
         try {
+            getContext().getSharedPreferences("clinic_helper", Context.MODE_PRIVATE).edit().putLong("armed", System.currentTimeMillis()).apply();
             DownloadManager dm = (DownloadManager) getContext().getSystemService(Context.DOWNLOAD_SERVICE);
             Uri u = dm.getUriForDownloadedFile(savedId());
             if (u == null) throw new Exception("file missing");
+            showHint();
+            try {
+                installSession(u);
+                call.resolve();
+                return;
+            } catch (Throwable se) {
+            }
             Intent i = new Intent(Intent.ACTION_VIEW);
             i.setDataAndType(u, "application/vnd.android.package-archive");
             i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
@@ -305,6 +318,205 @@ public class AppNative extends Plugin {
             call.resolve();
         } catch (Exception e) {
             call.reject("installApk: " + e);
+        }
+    }
+
+    /** سیشن کے ذریعے انسٹال: اینڈرائیڈ 12+ پر اگلی اپ ڈیٹس بغیر تصدیق اسکرین کے ہو جاتی ہیں، اور ایکسیسبلٹی کی پابندی (Restricted setting) بھی ہٹ جاتی ہے۔ */
+    private void installSession(Uri u) throws Exception {
+        Context cx = getContext();
+        android.content.pm.PackageInstaller pi = cx.getPackageManager().getPackageInstaller();
+        android.content.pm.PackageInstaller.SessionParams sp = new android.content.pm.PackageInstaller.SessionParams(android.content.pm.PackageInstaller.SessionParams.MODE_FULL_INSTALL);
+        if (Build.VERSION.SDK_INT >= 31) sp.setRequireUserAction(android.content.pm.PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED);
+        try { sp.setAppPackageName(cx.getPackageName()); } catch (Throwable e0) { }
+        int sid = pi.createSession(sp);
+        android.content.pm.PackageInstaller.Session ss = pi.openSession(sid);
+        try {
+            InputStream in = cx.getContentResolver().openInputStream(u);
+            OutputStream out = ss.openWrite("clinic.apk", 0, -1);
+            byte[] b = new byte[65536];
+            int n;
+            while ((n = in.read(b)) > 0) out.write(b, 0, n);
+            ss.fsync(out);
+            in.close();
+            out.close();
+            Intent it = new Intent(cx, InstallResultReceiver.class);
+            it.setAction("com.matabalshifa.clinic.INSTALL_RESULT");
+            int fl = android.app.PendingIntent.FLAG_UPDATE_CURRENT | (Build.VERSION.SDK_INT >= 31 ? android.app.PendingIntent.FLAG_MUTABLE : 0);
+            android.app.PendingIntent pend = android.app.PendingIntent.getBroadcast(cx, sid, it, fl);
+            ss.commit(pend.getIntentSender());
+        } catch (Exception e) {
+            ss.abandon();
+            throw e;
+        } finally {
+            ss.close();
+        }
+    }
+
+    private android.view.View hintView = null;
+
+    /** Play Protect کی اسکرین کے وقت اوپر بڑی ہدایت (چھونے پر کچھ نہیں روکتی)؛ اپ ڈیٹ کے بعد ایپ بند ہوتے ہی خود ختم۔ */
+    private void showHint() {
+        try {
+            final Context cx = getContext();
+            if (Build.VERSION.SDK_INT >= 23 && !android.provider.Settings.canDrawOverlays(cx)) return;
+            final android.view.WindowManager wm = (android.view.WindowManager) cx.getSystemService(Context.WINDOW_SERVICE);
+            final android.widget.TextView tv = new android.widget.TextView(cx);
+            tv.setText("👇👇 صرف یہ دبائیں 👇👇\n«Install without scanning»\n(چھوٹے الفاظ؛ «Scan app» نہ دبائیں)\nپھر فون کا کوڈ ڈالیں");
+            tv.setTextColor(0xFF111111);
+            tv.setBackgroundColor(0xFFFFD54F);
+            tv.setTextSize(26);
+            tv.setTypeface(null, android.graphics.Typeface.BOLD);
+            tv.setGravity(android.view.Gravity.CENTER);
+            tv.setPadding(24, 60, 24, 40);
+            int type = Build.VERSION.SDK_INT >= 26 ? android.view.WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY : android.view.WindowManager.LayoutParams.TYPE_PHONE;
+            android.view.WindowManager.LayoutParams lp = new android.view.WindowManager.LayoutParams(
+                android.view.WindowManager.LayoutParams.MATCH_PARENT, android.view.WindowManager.LayoutParams.WRAP_CONTENT, type,
+                android.view.WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | android.view.WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE | android.view.WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                android.graphics.PixelFormat.TRANSLUCENT);
+            lp.gravity = android.view.Gravity.TOP;
+            if (hintView != null) { try { wm.removeView(hintView); } catch (Throwable e0) { } }
+            hintView = tv;
+            wm.addView(tv, lp);
+            new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(new Runnable() {
+                public void run() { try { if (hintView == tv) { wm.removeView(tv); hintView = null; } } catch (Throwable e1) { } }
+            }, 90000);
+        } catch (Throwable e) {
+        }
+    }
+
+    @PluginMethod
+    public void hideHint(PluginCall call) {
+        try {
+            if (hintView != null) { ((android.view.WindowManager) getContext().getSystemService(Context.WINDOW_SERVICE)).removeView(hintView); hintView = null; }
+        } catch (Throwable e) {
+        }
+        call.resolve();
+    }
+
+    @PluginMethod
+    public void overlaySettings(PluginCall call) {
+        try {
+            Intent i = new Intent(android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + getContext().getPackageName()));
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            getContext().startActivity(i);
+            call.resolve();
+        } catch (Throwable e) {
+            call.reject(String.valueOf(e));
+        }
+    }
+
+    @PluginMethod
+    public void overlayStatus(PluginCall call) {
+        JSObject r = new JSObject();
+        r.put("on", Build.VERSION.SDK_INT < 23 || android.provider.Settings.canDrawOverlays(getContext()));
+        call.resolve(r);
+    }
+
+    @PluginMethod
+    public void openProtect(PluginCall call) {
+        Context cx = getContext();
+        try {
+            Intent i = new Intent();
+            i.setClassName("com.google.android.gms", "com.google.android.gms.security.settings.VerifyAppsSettingsActivity");
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            cx.startActivity(i);
+            call.resolve();
+            return;
+        } catch (Throwable e1) {
+        }
+        try {
+            Intent i = cx.getPackageManager().getLaunchIntentForPackage("com.android.vending");
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            cx.startActivity(i);
+            call.resolve();
+        } catch (Throwable e2) {
+            call.reject("no store");
+        }
+    }
+
+    @PluginMethod
+    public void protectOn(PluginCall call) {
+        JSObject r = new JSObject();
+        boolean on = true;
+        try {
+            android.content.ContentResolver cr = getContext().getContentResolver();
+            int en = android.provider.Settings.Global.getInt(cr, "package_verifier_enable", 1);
+            int cs = android.provider.Settings.Global.getInt(cr, "package_verifier_user_consent", 0);
+            if (en == 0 || cs == -1) on = false;
+        } catch (Throwable e) {
+        }
+        r.put("on", on);
+        call.resolve(r);
+    }
+
+    @PluginMethod
+    public void helperStatus(PluginCall call) {
+        JSObject r = new JSObject();
+        boolean on = false;
+        try {
+            String v = android.provider.Settings.Secure.getString(getContext().getContentResolver(), android.provider.Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
+            on = v != null && v.contains(getContext().getPackageName() + "/");
+        } catch (Exception e) {
+        }
+        r.put("on", on);
+        call.resolve(r);
+    }
+
+    @PluginMethod
+    public void helperSettings(PluginCall call) {
+        try {
+            Intent i = new Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS);
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            getContext().startActivity(i);
+            call.resolve();
+        } catch (Exception e) {
+            call.reject(String.valueOf(e));
+        }
+    }
+
+    @PluginMethod
+    public void helperArm(PluginCall call) {
+        getContext().getSharedPreferences("clinic_helper", Context.MODE_PRIVATE).edit().putLong("armed", System.currentTimeMillis()).apply();
+        call.resolve();
+    }
+
+    @PluginMethod
+    public void waSend(final PluginCall call) {
+        final Context cx = getContext();
+        try {
+            String phone = call.getString("phone", "").replaceAll("[^0-9]", "");
+            String text = call.getString("text", "");
+            if (phone.length() < 10) { call.reject("bad phone"); return; }
+            final android.content.SharedPreferences sp = cx.getSharedPreferences("clinic_helper", Context.MODE_PRIVATE);
+            sp.edit().putLong("wa_armed", System.currentTimeMillis()).putString("wa_res", "").apply();
+            Intent i = new Intent(Intent.ACTION_VIEW, Uri.parse("https://wa.me/" + phone + "?text=" + Uri.encode(text)));
+            i.setPackage("com.whatsapp");
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            try { cx.startActivity(i); } catch (Exception e1) {
+                i.setPackage("com.whatsapp.w4b");
+                try { cx.startActivity(i); } catch (Exception e2) { call.reject("no whatsapp"); return; }
+            }
+            new Thread(new Runnable() {
+                public void run() {
+                    String res = "";
+                    for (int k = 0; k < 40 && res.isEmpty(); k++) {
+                        try { Thread.sleep(500); } catch (Exception e) { }
+                        res = sp.getString("wa_res", "");
+                    }
+                    try { Thread.sleep(1500); } catch (Exception e) { }
+                    sp.edit().putLong("wa_armed", 0).apply();
+                    try {
+                        Intent b = cx.getPackageManager().getLaunchIntentForPackage(cx.getPackageName());
+                        if (b != null) { b.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT); cx.startActivity(b); }
+                    } catch (Exception e) { }
+                    JSObject r = new JSObject();
+                    r.put("ok", res.equals("ok"));
+                    r.put("res", res.isEmpty() ? "timeout" : res);
+                    call.resolve(r);
+                }
+            }).start();
+        } catch (Exception e) {
+            call.reject(String.valueOf(e));
         }
     }
 }

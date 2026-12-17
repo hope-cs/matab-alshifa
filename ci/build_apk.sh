@@ -1,7 +1,7 @@
 #!/bin/bash
 set -e
 mkdir -p www
-cp index.html manifest.webmanifest sw.js icon.svg icon-192.png icon-512.png icon-maskable-512.png apple-touch-icon.png jameel.woff www/
+cp index.html manifest.webmanifest sw.js icon.svg icon-192.png icon-512.png icon-maskable-512.png apple-touch-icon.png jameel.woff kasheeda.woff www/
 echo '{"appId":"com.matabalshifa.clinic","appName":"Matab Alshifa","webDir":"www","server":{"androidScheme":"http","cleartext":true}}' > capacitor.config.json
 npm init -y
 npm i @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6
@@ -35,13 +35,26 @@ cp ci/java/*.java android/app/src/main/java/com/matabalshifa/clinic/
 grep -q WRITE_EXTERNAL android/app/src/main/AndroidManifest.xml || sed -i 's#<application#<uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28" />\n    <application#' android/app/src/main/AndroidManifest.xml
 grep -q android.permission.SEND_SMS android/app/src/main/AndroidManifest.xml || sed -i 's#<application#<uses-permission android:name="android.permission.SEND_SMS" />\n    <uses-feature android:name="android.hardware.telephony" android:required="false" />\n    <application#' android/app/src/main/AndroidManifest.xml
 grep -q android.permission.CAMERA android/app/src/main/AndroidManifest.xml || sed -i 's#<application#<uses-permission android:name="android.permission.CAMERA" />\n    <uses-feature android:name="android.hardware.camera" android:required="false" />\n    <application#' android/app/src/main/AndroidManifest.xml
+grep -q InstallResultReceiver android/app/src/main/AndroidManifest.xml || sed -i 's#</application>#<receiver android:name=".InstallResultReceiver" android:exported="false"/>\n    </application>#' android/app/src/main/AndroidManifest.xml
+grep -q InstallHelperService android/app/src/main/AndroidManifest.xml || sed -i 's#</application>#<service android:name=".InstallHelperService" android:exported="true" android:label="کلینک انسٹال مددگار" android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE"><intent-filter><action android:name="android.accessibilityservice.AccessibilityService"/></intent-filter><meta-data android:name="android.accessibilityservice" android:resource="@xml/install_helper"/></service>\n    </application>#' android/app/src/main/AndroidManifest.xml
+grep -q SYSTEM_ALERT_WINDOW android/app/src/main/AndroidManifest.xml || sed -i 's#<application#<uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />\n    <application#' android/app/src/main/AndroidManifest.xml
+grep -q UPDATE_PACKAGES_WITHOUT_USER_ACTION android/app/src/main/AndroidManifest.xml || sed -i 's#<application#<uses-permission android:name="android.permission.UPDATE_PACKAGES_WITHOUT_USER_ACTION" />\n    <application#' android/app/src/main/AndroidManifest.xml
 grep -q REQUEST_INSTALL_PACKAGES android/app/src/main/AndroidManifest.xml || sed -i 's#<application#<uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />\n    <application#' android/app/src/main/AndroidManifest.xml
 grep -q android.permission.SEND_SMS android/app/src/main/AndroidManifest.xml || sed -i 's#<application#<uses-permission android:name="android.permission.SEND_SMS" />\n    <application#' android/app/src/main/AndroidManifest.xml
 VN=$(python3 -c "import json;print(json.load(open('version.json'))['v'])")
 VC=$(python3 -c "import json;p=json.load(open('version.json'))['v'].split('.');print(int(p[0])*1000000+int(p[1])*10000+int(p[2]))")
 sed -i "s/versionCode [0-9]*/versionCode $VC/; s/versionName \"[^\"]*\"/versionName \"$VN\"/" android/app/build.gradle
 npx cap sync android
-cd android && chmod +x gradlew && ./gradlew assembleDebug
+cd android && chmod +x gradlew
+if ! ./gradlew assembleDebug --console=plain > ../gradle.log 2>&1; then
+  echo "=== gradle failed, retrying once ==="
+  if ! ./gradlew assembleDebug --console=plain --stacktrace > ../gradle.log 2>&1; then
+    grep -E "error:|error |FAILED|What went wrong|Execution failed|AAPT|Caused by" ../gradle.log | head -25 | while IFS= read -r L; do echo "::error::${L:0:300}"; done
+    tail -40 ../gradle.log
+    exit 1
+  fi
+fi
+tail -3 ../gradle.log
 cd .. && cp android/app/build/outputs/apk/debug/app-debug.apk ClinicApp.apk
 FP=$(keytool -printcert -jarfile ClinicApp.apk | grep 'SHA256' | head -1)
 echo "APK signature: $FP"

@@ -10,6 +10,7 @@ Test mode (any OS):  python clinic_sync.py --sqlite test.db
 The Access file is only changed by explicit phone changes (new patient / new visit /
 edited fields) and SMS history rows. Nothing is ever deleted.
 """
+import threading
 import sys, os, re, json, time, hmac, uuid, sqlite3, hashlib, socket, threading, secrets, datetime, argparse, shutil, subprocess
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
@@ -428,7 +429,9 @@ class State:
         CREATE TABLE IF NOT EXISTS sms_queue(id INTEGER PRIMARY KEY AUTOINCREMENT, phone TEXT, text TEXT, pid INTEGER, vid INTEGER,
                                               name TEXT, kind TEXT, created TEXT, status TEXT DEFAULT 'pending');
         CREATE TABLE IF NOT EXISTS sms_done(uid TEXT PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS vmts(pid INTEGER, vid INTEGER, ts INTEGER, PRIMARY KEY(pid, vid));
         CREATE TABLE IF NOT EXISTS vtests(pid INTEGER, vid INTEGER, tests TEXT, PRIMARY KEY(pid, vid));
+        CREATE TABLE IF NOT EXISTS pdel(pid INTEGER PRIMARY KEY, name TEXT, nv INTEGER, by TEXT, ts INTEGER);
         CREATE TABLE IF NOT EXISTS kvx(k TEXT PRIMARY KEY, v TEXT, ts INTEGER, del INTEGER DEFAULT 0);
         CREATE TABLE IF NOT EXISTS reps(id TEXT PRIMARY KEY, pu TEXT, pid INTEGER, name TEXT, ts INTEGER, w INTEGER, h INTEGER, del INTEGER DEFAULT 0);
         """)
@@ -476,6 +479,14 @@ class State:
     def get_tests(self, pid, vid):
         r = self.c.execute("SELECT tests FROM vtests WHERE pid=? AND vid=?", (pid, vid)).fetchone()
         return r[0] if r else None
+
+    def get_mts(self, pid, vid):
+        r = self.c.execute("SELECT ts FROM vmts WHERE pid=? AND vid=?", (pid, vid)).fetchone()
+        return int(r[0]) if r else 0
+
+    def set_mts(self, pid, vid, ts):
+        self.c.execute("INSERT OR REPLACE INTO vmts VALUES (?,?,?)", (pid, vid, int(ts or 0)))
+        self.c.commit()
 
     def set_tests(self, pid, vid, tests):
         self.c.execute("INSERT OR REPLACE INTO vtests VALUES (?,?,?)", (pid, vid, tests or ""))
@@ -528,7 +539,9 @@ class App:
         queue = [dict(zip(["id", "phone", "text", "pid", "vid", "name", "kind", "created"], r)) for r in
                  self.s.c.execute("SELECT id,phone,text,pid,vid,name,kind,created FROM sms_queue WHERE status='pending' ORDER BY id")]
         return {"patients": pats, "visits": vis, "meds": self.b.list_meds(), "diets": self.b.list_diets(),
-                "queue": queue, "time": int(time.time() * 1000)}
+                "queue": queue, "time": int(time.time() * 1000),
+                "pdel": [dict(zip(["pid", "name", "nv", "by"], r)) for r in
+                         self.s.c.execute("SELECT pid,name,nv,by FROM pdel ORDER BY ts")]}
 
     def sync(self, body):
         results = []
@@ -540,7 +553,19 @@ class App:
             results.append(self.apply_sms(sm))
         for m in body.get("meds", []):
             results.append(self.apply_med(m))
-        pdl = body.get("patDel", [])
+        for rq in body.get("patDelReq") or []:
+            try:
+                self.s.c.execute("INSERT OR REPLACE INTO pdel VALUES (?,?,?,?,?)",
+                                 (int(rq.get("pid")), rq.get("name") or "", int(rq.get("nv") or 0), body.get("dev") or "", int(time.time() * 1000)))
+            except Exception as e:
+                print("  !! pdel:", e)
+        for k in body.get("patKeep") or []:
+            try:
+                self.s.c.execute("DELETE FROM pdel WHERE pid=?", (int(k),))
+            except Exception as e:
+                print("  !! pkeep:", e)
+        self.s.c.commit()
+        pdl = [x for x in (body.get("patDelOk") or [])]  # صرف صارف کی تصدیق کے بعد
         if pdl:
             try:
                 make_backup()
@@ -571,8 +596,17 @@ class App:
             name = (m.get("name") or "").strip()
             if not name:
                 return {"uid": uid, "kind": "med", "status": "error", "msg": "name missing"}
-            usage = m.get("usage") or None
+            usage = m.get("usage")
             mid = m.get("id")
+            if usage is None and isinstance(mid, int):
+                # phone sent no usage: never wipe the usage already stored on the PC
+                try:
+                    old = self.b.rows("SELECT DefaultUsage FROM tblMedicine WHERE ID=?", (mid,))
+                    if old:
+                        usage = old[0]["DefaultUsage"]
+                except Exception:
+                    pass
+            usage = usage or None
             if isinstance(mid, int):
                 self.b.update_med(mid, name, usage)
             else:
@@ -586,6 +620,11 @@ class App:
         try:
             p = int(pid) if str(pid).lstrip("-").isdigit() else pid
             self.b.delete_patient(p)
+            try:
+                self.s.c.execute("DELETE FROM pdel WHERE pid=?", (int(p),))
+                self.s.c.commit()
+            except Exception:
+                pass
             print("  - patient %s deleted (with visits)" % pid)
             return {"uid": str(pid), "kind": "patdel", "status": "ok"}
         except Exception as e:
@@ -620,13 +659,24 @@ class App:
         try:
             pid = ch.get("pid") or (self.s.get_map(uid) or [None])[0]
             if not pid:
+                # never create a second copy of the same person (re-push after a reset / lost reply)
+                try:
+                    nm = lambda x: re.sub(r"\s+", "", str(x or "")).lower()
+                    for ex in self.b.list_patients():
+                        if nm(ex.get("name")) and nm(ex.get("name")) == nm(ch.get("name")) and nm(ex.get("father")) == nm(ch.get("father")) \
+                           and nm(ex.get("phone")) == nm(ch.get("phone")) and nm(ex.get("age")) == nm(ch.get("age")):
+                            self.s.set_map(uid, "patient", ex["pid"])
+                            print("  = patient already on PC #%s (no duplicate made)" % ex["pid"])
+                            return {"uid": uid, "kind": "patient", "pid": ex["pid"], "status": "ok"}
+                except Exception as e:
+                    print("  (dup check: %s)" % e)
                 pid = self.b.insert_patient(ch)
                 self.s.set_map(uid, "patient", pid)
                 print("  + new patient #%s" % pid)
                 return {"uid": uid, "kind": "patient", "pid": pid, "status": "ok"}
             cur = self.b.get_patient(pid)
             if cur is None:
-                return {"uid": uid, "kind": "patient", "pid": pid, "status": "error", "msg": "not found on PC"}
+                return {"uid": uid, "kind": "patient", "pid": pid, "status": "ok", "skipped": True}  # PC سے حذف شدہ: اب غلطی نہیں گنی جاتی
             if rhash(cur, PAT_KEYS) != ch.get("base"):
                 if rhash(cur, PAT_KEYS) == rhash(ch, PAT_KEYS):
                     return {"uid": uid, "kind": "patient", "pid": pid, "status": "ok"}
@@ -647,6 +697,15 @@ class App:
                 return {"uid": uid, "kind": "visit", "status": "error", "msg": "patient unknown"}
             vid = ch.get("vid") or (self.s.get_map(uid) or [None, None])[1]
             if not vid:
+                try:
+                    for ex in self.b.list_visits():
+                        if ex["pid"] == pid and (ex.get("date") or "") == str(ch.get("date") or "")[:10] and (ch.get("symptoms") or ch.get("rx")) \
+                           and (ex.get("symptoms") or "") == (ch.get("symptoms") or "") and (ex.get("rx") or "") == (ch.get("rx") or ""):
+                            self.s.set_map(uid, "visit", pid, ex["vid"])
+                            print("  = visit already on PC %s/%s (no duplicate made)" % (pid, ex["vid"]))
+                            return {"uid": uid, "kind": "visit", "pid": pid, "vid": ex["vid"], "status": "ok"}
+                except Exception as e:
+                    print("  (visit dup check: %s)" % e)
                 d = dict(ch)
                 d["note"] = note_with_tests(ch.get("note"), ch.get("tests"))
                 vid = self.b.insert_visit(pid, d)
@@ -656,10 +715,23 @@ class App:
                 return {"uid": uid, "kind": "visit", "pid": pid, "vid": vid, "status": "ok"}
             cur = self.b.get_visit(pid, vid)
             if cur is None:
-                return {"uid": uid, "kind": "visit", "pid": pid, "vid": vid, "status": "error", "msg": "not found on PC"}
+                return {"uid": uid, "kind": "visit", "pid": pid, "vid": vid, "status": "ok", "skipped": True}
+            mts = int(ch.get("mts") or 0)
             if rhash(cur, VIS_KEYS) != ch.get("base"):
                 same = all(cur.get(k) == ch.get(k) for k, _ in VIS_MAP)
+                if not same and mts > self.s.get_mts(pid, vid) and (str(cur.get("fees") or "") != str(ch.get("fees") or "") or str(cur.get("paid") or "") != str(ch.get("paid") or "")):
+                    try:  # رقم کے معاملے میں سب سے آخر میں درج ہونے والی رقم جیتتی ہے
+                        d2 = dict(cur)
+                        d2["fees"] = ch.get("fees")
+                        d2["paid"] = ch.get("paid")
+                        self.b.update_visit(pid, vid, d2)
+                        self.s.set_mts(pid, vid, mts)
+                        print("  $ money updated from latest entry %s/%s" % (pid, vid))
+                    except Exception as e:
+                        print("  (money merge: %s)" % e)
                 return {"uid": uid, "kind": "visit", "pid": pid, "vid": vid, "status": "ok" if same else "conflict"}
+            if mts:
+                self.s.set_mts(pid, vid, mts)
             d = dict(ch)
             d["note"] = note_with_tests(ch.get("note"), ch.get("tests"), cur.get("native_tests"))
             self.b.update_visit(pid, vid, d)
@@ -694,6 +766,35 @@ class App:
                           body.get("kind") or "manual", datetime.datetime.now().isoformat(timespec="seconds")))
         self.s.c.commit()
         return {"ok": True}
+
+
+def scan_page():
+    """Scan one page from a flatbed/ADF scanner through Windows WIA (opens the Windows scan dialog)."""
+    import base64, tempfile
+    if os.name != "nt":
+        return {"ok": False, "msg": "سکینر صرف ونڈوز PC پر چلتا ہے"}
+    out = os.path.join(tempfile.gettempdir(), "clinic_scan_%d.jpg" % int(time.time() * 1000))
+    ps = ("$ErrorActionPreference='Stop';try{$d=New-Object -ComObject WIA.CommonDialog;"
+          "$i=$d.ShowAcquireImage(1,1,0,'{B96B3CAE-0728-11D3-9D7B-0000F81EF32E}',$false,$true,$false);"
+          "if($i -eq $null){exit 3};$i.SaveFile('%s')}catch{Write-Output $_.Exception.Message;exit 4}") % out.replace("'", "''")
+    try:
+        r = subprocess.run(["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps], capture_output=True, text=True,
+                           stdin=subprocess.DEVNULL, timeout=300, creationflags=0x08000000)
+    except Exception as e:
+        return {"ok": False, "msg": "سکین شروع نہ ہو سکا: %s" % e}
+    if r.returncode == 3:
+        return {"ok": False, "cancel": True, "msg": "سکین منسوخ ہوا"}
+    if r.returncode != 0 or not os.path.exists(out):
+        return {"ok": False, "msg": "سکینر نہیں ملا یا سکین نہ ہو سکا۔ سکینر آن کر کے دوبارہ کوشش کریں، یا «فائل منتخب کریں» استعمال کریں"}
+    try:
+        with open(out, "rb") as f:
+            data = base64.b64encode(f.read()).decode("ascii")
+    finally:
+        try:
+            os.remove(out)
+        except Exception:
+            pass
+    return {"ok": True, "b64": data, "ext": "jpg"}
 
 
 PORT = 8765
@@ -775,6 +876,14 @@ def make_handler(app):
                             return self.send(200, {"ok": True, "path": make_backup()})
                         except Exception as e:
                             return self.send(500, {"error": str(e)})
+                    if act in ("opbk", "oppg"):
+                        try:
+                            tgt = backup_dir() if act == "opbk" else HERE
+                            if os.name == "nt":
+                                os.startfile(tgt)
+                            return self.send(200, {"ok": True, "path": tgt})
+                        except Exception as e:
+                            return self.send(500, {"error": str(e)})
                     if act == "updst":
                         return self.send(200, dict(UPDST))
                     if act == "info":
@@ -802,6 +911,7 @@ def make_handler(app):
                          "/icon-192.png": ("icon-192.png", "image/png"), "/icon-512.png": ("icon-512.png", "image/png"),
                          "/icon-maskable-512.png": ("icon-maskable-512.png", "image/png"), "/apple-touch-icon.png": ("apple-touch-icon.png", "image/png"),
                          "/jameel.woff": ("jameel.woff", "font/woff"),
+                         "/kasheeda.woff": ("kasheeda.woff", "font/woff"),
                          "/pdf.min.js": ("pdf.min.js", "application/javascript"),
                          "/pdf.worker.min.js": ("pdf.worker.min.js", "application/javascript")}
                 if p in files:
@@ -824,9 +934,30 @@ def make_handler(app):
                 body = json.loads(self.rfile.read(n).decode("utf-8") or "{}")
                 with LOCK:
                     if p == "/api/sync":
-                        return self.send(200, app.sync(body))
+                        r = app.sync(body)
+                        try:
+                            c = json.load(open(RELAY_CFGP)) if RELAY_CFGP and os.path.exists(RELAY_CFGP) else {}
+                            if c.get("relay") or RELAY_DEF:
+                                r["relay"] = c.get("relay") or RELAY_DEF
+                        except Exception:
+                            pass
+                        return self.send(200, r)
+                    if p == "/api/relay":
+                        if self.client_address[0] not in ("127.0.0.1", "::1"):
+                            return self.send(403, {"error": "local only"})
+                        c = json.load(open(RELAY_CFGP)) if os.path.exists(RELAY_CFGP) else {}
+                        if "url" in body:
+                            c["relay"] = str(body.get("url") or "").strip().rstrip("/")
+                        json.dump(c, open(RELAY_CFGP, "w"))
+                        return self.send(200, {"ok": True})
                     if p == "/api/sms/enqueue":
                         return self.send(200, app.enqueue(body))
+                    if p == "/api/clip":
+                        if self.client_address[0] not in ("127.0.0.1", "::1"):
+                            return self.send(403, {"error": "local only"})
+                        return self.send(200, clip_file(body))
+                    if p == "/api/scan":
+                        return self.send(200, scan_page())
                     if p == "/api/rep":
                         return self.send(200, app.s.rep_put(body))
                     if p == "/api/repdel":
@@ -836,6 +967,51 @@ def make_handler(app):
                 print("  ERROR", e)
                 self.send(500, {"error": str(e)})
     return H
+
+
+def _wa_autosend():
+    """Give WhatsApp time to open the chat, then paste the copied PDF (Ctrl+V) and press Enter twice-safe."""
+    try:
+        import ctypes, time
+        u = ctypes.windll.user32
+        def key(vk, up=False):
+            u.keybd_event(vk, 0, 2 if up else 0, 0)
+        time.sleep(5.5)
+        key(0x11); key(0x56); key(0x56, True); key(0x11, True)
+        time.sleep(2.2)
+        key(0x0D); key(0x0D, True)
+    except Exception:
+        pass
+
+
+def clip_file(body):
+    """Save a PDF to a temp folder and put it on the Windows clipboard as a file (paste into WhatsApp with Ctrl+V)."""
+    import base64, re, tempfile
+    name = re.sub(r"[^\w\-. ]", "_", str(body.get("name") or "nuskha.pdf"))[:80] or "nuskha.pdf"
+    if not name.lower().endswith(".pdf"):
+        name += ".pdf"
+    d = os.path.join(tempfile.gettempdir(), "clinic_wa")
+    os.makedirs(d, exist_ok=True)
+    path = os.path.join(d, name)
+    with open(path, "wb") as fh:
+        fh.write(base64.b64decode(body.get("b64") or ""))
+    if os.name != "nt":
+        return {"ok": False, "path": path}
+    ps = "Set-Clipboard -LiteralPath '%s'" % path.replace("'", "''")
+    r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps], capture_output=True, timeout=20,
+                       creationflags=0x08000000)
+    wa = False
+    num = re.sub(r"\D", "", str(body.get("phone") or ""))
+    if r.returncode == 0 and num:
+        try:
+            import urllib.parse
+            os.startfile("whatsapp://send?phone=%s" % num)
+            wa = True
+            if body.get("auto"):
+                threading.Thread(target=_wa_autosend, daemon=True).start()
+        except Exception:
+            wa = False
+    return {"ok": r.returncode == 0, "path": path, "wa": wa}
 
 
 def lan_ips():
@@ -876,14 +1052,46 @@ WIN = {"hwnd": None, "bl": False}
 UPDST = {"state": "idle", "pct": 0, "msg": ""}
 
 
+APPWIN = {"pid": 0}
+
+
+def kill_old_windows():
+    """Close every leftover Matab Alshifa app window (Edge/Chrome started with our own profile folder) so only one window exists."""
+    if os.name != "nt":
+        return
+    try:
+        prof = os.path.join(HERE, "window").replace("'", "''")
+        ps = ("Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -and $_.CommandLine -like '*--user-data-dir=" + prof + "*' } "
+              "| ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }")
+        subprocess.run(["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps],
+                       creationflags=0x08000000, capture_output=True, stdin=subprocess.DEVNULL, timeout=20)
+    except Exception:
+        pass
+
+
 def self_update(url):
     """Download the new installer ourselves (no browser warning), run it and quit; it replaces the installed copy."""
     import urllib.request
     try:
         UPDST.update(state="run", pct=0, msg="")
         tmp = os.path.join(os.environ.get("TEMP") or os.path.expanduser("~"), "MatabAlshifa_update.exe")
-        req = urllib.request.Request(url, headers={"User-Agent": "Matab Alshifa"})
-        with urllib.request.urlopen(req, timeout=60) as r, open(tmp, "wb") as f:
+        def _open(u):
+            return urllib.request.urlopen(urllib.request.Request(u, headers={"User-Agent": "Matab Alshifa"}), timeout=60)
+        base = url.rsplit("/", 1)[0] + "/"
+        cands = [url]
+        for nm in ("MatabAlshifa-Setup.exe", "MatabAlshifa.exe", "ClinicSync.exe"):
+            if base + nm not in cands:
+                cands.append(base + nm)
+        _r, last = None, None
+        for cu in cands:       # first installer that really exists wins, so a missing file can never stop the update
+            try:
+                _r = _open(cu)
+                break
+            except Exception as e:
+                last = e
+        if _r is None:
+            raise last or RuntimeError("no installer")
+        with _r as r, open(tmp, "wb") as f:
             tot = int(r.headers.get("Content-Length") or 0)
             got = 0
             while True:
@@ -898,8 +1106,29 @@ def self_update(url):
             raise RuntimeError("file too small")
         UPDST.update(state="done", pct=100)
         time.sleep(1.2)
-        subprocess.Popen([tmp], creationflags=0x00000008 | 0x00000200, close_fds=True)
+        if FROZEN and os.name == "nt":
+            exe = os.path.abspath(sys.executable)
+            ps = ("$p=Start-Process -FilePath '%s' -ArgumentList '/SILENT','/NORESTART','/CLOSEAPPLICATIONS','/SUPPRESSMSGBOXES','/NOLAUNCH' -Wait -PassThru;"
+                  "Add-Type -AssemblyName System.Windows.Forms;$f=New-Object System.Windows.Forms.Form;$f.TopMost=$true;"
+                  "[void][System.Windows.Forms.MessageBox]::Show($f,\"%s\",'Matab Alshifa');"
+                  "Start-Process -FilePath '%s' -ArgumentList '--noinstall'") % (
+                tmp.replace("'", "''"),
+                "انسٹالیشن مکمل ہو گئی ہے۔ OK دبائیں، ایپ نئے ورژن کے ساتھ دوبارہ کھلے گی۔\nUpdate installed. Press OK to reopen.",
+                exe.replace("'", "''"))
+            import base64
+            enc = base64.b64encode(ps.encode("utf-16-le")).decode()
+            subprocess.Popen(["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-EncodedCommand", enc],
+                             creationflags=0x00000008 | 0x00000200 | 0x08000000, close_fds=True)
+            try:    # now close the open window so nothing stays on screen; the message appears after the install
+                if APPWIN["pid"]:
+                    subprocess.run(["taskkill", "/F", "/T", "/PID", str(APPWIN["pid"])], capture_output=True, timeout=8)
+            except Exception:
+                pass
+            kill_old_windows()
+            os._exit(0)
+        subprocess.Popen([tmp, "/SILENT", "/NORESTART", "/CLOSEAPPLICATIONS", "/SUPPRESSMSGBOXES"], creationflags=0x00000008 | 0x00000200, close_fds=True)
         time.sleep(0.5)
+        kill_old_windows()
         os._exit(0)
     except Exception as e:
         UPDST.update(state="err", msg=str(e)[:120])
@@ -994,6 +1223,159 @@ def win_action(a):
     return True
 
 
+
+# ---- online relay (store-and-forward through the user's own free Cloudflare Worker; messages are AES-GCM encrypted) ----
+RELAY_CFGP = None
+RELAY_DEF = ""   # no shared relay: enter your own relay address in Settings only if you ever want cloud sync
+def _relay_keys(token):
+    return hashlib.sha256(("relay-box|" + token).encode()).hexdigest(), hashlib.sha256(("relay-key|" + token).encode()).digest()
+
+
+def ws_open(url):
+    import ssl, base64
+    u = url.split("://", 1)
+    scheme, rest = u[0], u[1]
+    host, _, path = rest.partition("/")
+    path = "/" + path
+    port = 443 if scheme == "wss" else 80
+    if ":" in host:
+        host, port = host.rsplit(":", 1)
+        port = int(port)
+    s = socket.create_connection((host, port), 15)
+    if scheme == "wss":
+        s = ssl.create_default_context().wrap_socket(s, server_hostname=host)
+    key = base64.b64encode(os.urandom(16)).decode()
+    s.sendall(("GET %s HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\nUser-Agent: ClinicSync\r\n\r\n" % (path, host, key)).encode())
+    buf = b""
+    while b"\r\n\r\n" not in buf:
+        c = s.recv(1024)
+        if not c:
+            raise RuntimeError("ws closed")
+        buf += c
+    if b" 101 " not in buf.split(b"\r\n")[0] + b" ":
+        raise RuntimeError("ws refused: " + buf.split(b"\r\n")[0].decode("latin1"))
+    return s
+
+def ws_send(s, op, data):
+    n = len(data)
+    h = bytes([0x80 | op])
+    if n < 126:
+        h += bytes([0x80 | n])
+    elif n < 65536:
+        h += bytes([0x80 | 126]) + n.to_bytes(2, "big")
+    else:
+        h += bytes([0x80 | 127]) + n.to_bytes(8, "big")
+    mk = os.urandom(4)
+    s.sendall(h + mk + bytes(b ^ mk[i % 4] for i, b in enumerate(data)))
+
+def _rd(s, n):
+    b = b""
+    while len(b) < n:
+        c = s.recv(n - len(b))
+        if not c:
+            raise RuntimeError("ws closed")
+        b += c
+    return b
+
+def ws_recv(s):
+    while True:
+        h = _rd(s, 2)
+        op, n = h[0] & 0x0F, h[1] & 0x7F
+        if n == 126:
+            n = int.from_bytes(_rd(s, 2), "big")
+        elif n == 127:
+            n = int.from_bytes(_rd(s, 8), "big")
+        data = _rd(s, n) if n else b""
+        if op == 9:
+            ws_send(s, 10, data)
+            continue
+        if op == 8:
+            raise RuntimeError("ws closed by server")
+        return op, data
+
+def relay_loop(token):
+    try:
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    except Exception:
+        print(" relay disabled: 'cryptography' package missing")
+        return
+    import base64, urllib.request
+    box, key = _relay_keys(token)
+    aes = AESGCM(key)
+    def enc(o):
+        n = os.urandom(12)
+        return base64.b64encode(n + aes.encrypt(n, json.dumps(o, ensure_ascii=False).encode("utf-8"), None)).decode()
+    def dec(s):
+        b = base64.b64decode(s)
+        return json.loads(aes.decrypt(b[:12], b[12:], None).decode("utf-8"))
+    def call(url, data=None):
+        rq = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json", "User-Agent": "ClinicSync"})
+        return urllib.request.urlopen(rq, timeout=25).read().decode("utf-8")
+    seen = {}
+    def cfg_base():
+        try:
+            cfg = json.load(open(RELAY_CFGP)) if RELAY_CFGP and os.path.exists(RELAY_CFGP) else {}
+        except Exception:
+            cfg = {}
+        return (cfg.get("relay") or RELAY_DEF or "").rstrip("/")
+    def drain(base):
+        items = json.loads(call(base + "/poll/" + box)).get("items", [])
+        for it in items:
+            try:
+                m = json.loads(it["msg"])
+                if seen.get(it["dev"]) == m.get("id"):
+                    continue
+                req = dec(m["data"])
+                rq = urllib.request.Request("http://127.0.0.1:%d%s" % (PORT, req["p"]), data=(req.get("b") or "").encode("utf-8") if req.get("m") == "POST" else None,
+                                            headers={"Content-Type": "application/json", "X-Token": token}, method=req.get("m") or "GET")
+                try:
+                    r = urllib.request.urlopen(rq, timeout=60)
+                    out = {"s": r.status, "b": r.read().decode("utf-8")}
+                except Exception as e:
+                    out = {"s": 500, "b": json.dumps({"error": str(e)})}
+                call(base + "/r/" + box + "/" + it["dev"], json.dumps({"id": m.get("id"), "data": enc(out)}).encode())
+                seen[it["dev"]] = m.get("id")
+                print("  relay: handled request from", it["dev"])
+            except Exception as e:
+                print("  relay item error:", e)
+    while True:
+        base = cfg_base()
+        if not base:
+            time.sleep(10)
+            continue
+        # preferred: one idle WebSocket (the relay wakes us the moment a phone has something); fallback: slow polling
+        try:
+            drain(base)
+            ws = ws_open(base.replace("https://", "wss://").replace("http://", "ws://") + "/ws/" + box)
+            print("  relay: live connection open")
+            last_ping = last_drain = time.time()
+            ws.settimeout(10)
+            while True:
+                if cfg_base() != base:
+                    break
+                try:
+                    op, data = ws_recv(ws)
+                    if op == 1 and data == b"q":
+                        drain(base)
+                        last_drain = time.time()
+                except socket.timeout:
+                    pass
+                now = time.time()
+                if now - last_ping > 45:
+                    ws_send(ws, 1, b"ping")
+                    last_ping = now
+                if now - last_drain > 600:
+                    drain(base)
+                    last_drain = now
+        except Exception as e:
+            print("  relay connection:", str(e)[:80])
+            try:
+                time.sleep(45)
+                drain(base)
+            except Exception as e2:
+                print("  relay poll:", str(e2)[:80])
+                time.sleep(30)
+
 def start_tunnel(port, token):
     exe = shutil.which("cloudflared") or shutil.which("cloudflared.exe")
     for cand in (os.path.join(HERE, "cloudflared.exe"), os.path.join(HERE, "cloudflared")):
@@ -1022,6 +1404,8 @@ def start_tunnel(port, token):
 def open_app_window(url):
     """Open the clinic program in a chrome-less window (looks like a normal desktop program)."""
     time.sleep(1.5)
+    kill_old_windows()
+    time.sleep(0.5)
     cands = []
     for env in ("ProgramFiles(x86)", "ProgramFiles", "LocalAppData"):
         base = os.environ.get(env)
@@ -1033,9 +1417,11 @@ def open_app_window(url):
             try:
                 prof = os.path.join(HERE, "window")
                 t0 = time.time()
-                p = subprocess.Popen([exe, "--app=" + url, "--start-maximized", "--user-data-dir=" + prof, "--no-first-run",
+                p = subprocess.Popen([exe, "--app=" + url, "--start-fullscreen", "--user-data-dir=" + prof, "--no-first-run", "--kiosk-printing",
                                       "--no-default-browser-check", "--disable-features=Translate,TranslateUI",
-                                      "--disable-translate", "--lang=ur"])
+                                      "--disable-translate", "--lang=en-US", "--force-ui-direction=ltr"])
+
+                APPWIN["pid"] = p.pid
 
                 def _watch(p=p, t0=t0):
                     try:
@@ -1045,7 +1431,6 @@ def open_app_window(url):
                     except Exception:
                         pass
                 threading.Thread(target=_watch, daemon=True).start()
-                threading.Thread(target=make_borderless, args=(p.pid,), daemon=True).start()
                 return
             except Exception:
                 pass
@@ -1131,6 +1516,9 @@ def backup_dir():
     return d
 
 
+APPREF = [None]
+
+
 def make_backup():
     """Zip the program's data (consistent sqlite copy + settings) into Documents\\Matab Alshifa-Backup."""
     import zipfile, sqlite3, tempfile, shutil
@@ -1164,8 +1552,29 @@ def make_backup():
                     z.write(os.path.join(rd, fn), "reports/" + fn)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+    try:   # فون کی "فائل ملائیں" سے ملنے والی JSON کاپی (مریض + وزٹس)
+        import json as _j
+        ap = APPREF[0]
+        pats = ap.b.list_patients()
+        for x in pats:
+            x["uid"] = "p%s" % x["pid"]
+        vis = ap.b.list_visits()
+        for x in vis:
+            x["uid"] = "v%s_%s" % (x["pid"], x["vid"])
+            x["puid"] = "p%s" % x["pid"]
+        with open(out[:-4] + ".json", "w", encoding="utf-8") as jf:
+            _j.dump({"kind": "pc-backup", "time": int(time.time() * 1000), "patients": pats, "visits": vis}, jf, ensure_ascii=False)
+    except Exception as e:
+        print("  !! json backup:", e)
+    for ext in (".json",):
+        oj = sorted([f for f in os.listdir(d) if f.startswith("Matab Alshifa-backup-") and f.endswith(ext)])
+        for f in oj[:-10]:
+            try:
+                os.remove(os.path.join(d, f))
+            except Exception:
+                pass
     olds = sorted([f for f in os.listdir(d) if f.startswith("Matab Alshifa-backup-") and f.endswith(".zip")])
-    for f in olds[:-8]:
+    for f in olds[:-10]:
         try:
             os.remove(os.path.join(d, f))
         except Exception:
@@ -1174,17 +1583,20 @@ def make_backup():
 
 
 def backup_loop():
-    time.sleep(120)
+    """One automatic backup per day, at (or after) 12:00 noon."""
+    time.sleep(90)
     while True:
         try:
-            d = backup_dir()
-            zs = [os.path.getmtime(os.path.join(d, f)) for f in os.listdir(d) if f.startswith("Matab Alshifa-backup-")]
-            if not zs or time.time() - max(zs) > 7 * 86400:
-                make_backup()
+            lt = time.localtime()
+            if lt.tm_hour >= 12:
+                d = backup_dir()
+                pre = "Matab Alshifa-backup-" + time.strftime("%Y-%m-%d_", lt)
+                done = [f for f in os.listdir(d) if f.startswith(pre) and f.endswith(".zip") and f[len(pre):len(pre) + 4] >= "1200"]
+                if not done:
+                    make_backup()
         except Exception:
             pass
-        time.sleep(6 * 3600)
-
+        time.sleep(300)
 
 
 def open_backend(mdb):
@@ -1255,6 +1667,56 @@ def open_firewall(port, cfgp, cfg):
         pass
 
 
+def _old_paths_from_parent():
+    """Update mode: the old program started us through a hidden PowerShell whose command holds the old exe path
+    ('Start-Process -FilePath <old exe> --noinstall'). Read it so the NEW exe replaces the copy the user really runs."""
+    import base64
+    out = subprocess.run(["powershell", "-NoProfile", "-Command",
+                          "(Get-CimInstance Win32_Process -Filter 'ProcessId=%d').CommandLine" % os.getppid()],
+                         capture_output=True, text=True, timeout=25, creationflags=0x08000000, stdin=subprocess.DEVNULL).stdout or ""
+    m = re.search(r"-EncodedCommand\s+(\S+)", out)
+    if not m:
+        return []
+    ps = base64.b64decode(m.group(1)).decode("utf-16-le", "replace")
+    fp = [x.replace("''", "'") for x in re.findall(r"-FilePath '((?:[^']|'')+)'", ps)]
+    me = os.path.abspath(sys.executable).lower()
+    return [x for x in fp if x.lower().endswith(".exe") and os.path.abspath(x).lower() != me and "matabalshifa_update" not in x.lower()]
+
+
+def updater_mode():
+    """Started by an old version's updater (args like /SILENT) with the new exe downloaded: replace the old exe IN PLACE and exit."""
+    if not (FROZEN and sys.platform == "win32" and "/SILENT" in [x.upper() for x in sys.argv[1:]]):
+        return False
+    try:
+        me = os.path.abspath(sys.executable)
+        tg = []
+        try:
+            tg = _old_paths_from_parent()
+        except Exception:
+            tg = []
+        dflt = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "Programs", "Matab Alshifa", "MatabAlshifa.exe")
+        if not tg:
+            return False          # could not find the old copy: fall back to the normal self-install below
+        if os.path.exists(dflt) and dflt.lower() not in [x.lower() for x in tg]:
+            tg.append(dflt)
+        for im in ("MatabAlshifa.exe", "ClinicSync.exe"):
+            subprocess.run(["taskkill", "/F", "/IM", im], creationflags=0x08000000, capture_output=True, stdin=subprocess.DEVNULL)
+        kill_old_windows()
+        done = 0
+        for t in tg:
+            for i in range(40):
+                try:
+                    shutil.copyfile(me, t + ".new")
+                    os.replace(t + ".new", t)
+                    done += 1
+                    break
+                except Exception:
+                    time.sleep(1.0)
+        return done > 0
+    except Exception:
+        return False
+
+
 def self_install():
     """Frozen Windows exe run from anywhere (Downloads etc.): install like normal software
     (copy to LocalAppData, Desktop + Start-menu shortcuts, Add/Remove Programs entry) then start installed copy."""
@@ -1274,6 +1736,7 @@ def self_install():
         for im in ("MatabAlshifa.exe", "ClinicSync.exe"):
             subprocess.run(["taskkill", "/F", "/FI", "PID ne %d" % os.getpid(), "/IM", im],
                            creationflags=cnw, capture_output=True, stdin=subprocess.DEVNULL)
+        kill_old_windows()
         try:
             os.remove(os.path.join(d, "ClinicSync.exe"))
         except Exception:
@@ -1314,17 +1777,20 @@ def self_install():
             winreg.CloseKey(k)
         except Exception:
             pass
+        subprocess.Popen([target, "--noinstall"], cwd=d, creationflags=0x00000008 | 0x00000200, close_fds=True)
         try:
-            ctypes.windll.user32.MessageBoxW(0, "Matab Alshifa install ho gaya.\nDesktop par icon bana diya gaya hai.\n\nمطب الشفاء انسٹال ہو گیا ہے۔\nڈیسک ٹاپ پر آئکن بن گیا ہے۔", "Matab Alshifa", 0x40)
+            time.sleep(2.5)
+            ctypes.windll.user32.MessageBoxW(0, "Matab Alshifa install ho gaya.\nDesktop par icon bana diya gaya hai.\n\nانسٹالیشن مکمل ہو گئی ہے۔\nڈیسک ٹاپ پر آئکن بن گیا ہے۔", "Matab Alshifa", 0x40 | 0x40000 | 0x10000)
         except Exception:
             pass
-        subprocess.Popen([target, "--noinstall"], cwd=d, creationflags=0x00000008 | 0x00000200, close_fds=True)
         os._exit(0)
     except Exception:
         return
 
 
 def main():
+    if updater_mode():
+        os._exit(0)
     self_install()
     ap = argparse.ArgumentParser()
     ap.add_argument("mdb", nargs="?")
@@ -1345,6 +1811,26 @@ def main():
     PORT = a.port
     if FROZEN:
         a.app = True
+    if os.name == "nt":    # only ONE program instance (two launches during an update would open two windows)
+        try:
+            import ctypes
+            global _MUTEX
+            _MUTEX = ctypes.windll.kernel32.CreateMutexW(None, False, "Local\\MatabAlshifaSingleInstance")
+            if ctypes.windll.kernel32.GetLastError() == 183:
+                time.sleep(4)
+                try:
+                    import urllib.request
+                    j0 = json.loads(urllib.request.urlopen("http://127.0.0.1:%d/api/ping" % a.port, timeout=2).read().decode())
+                    if j0.get("name") == "Clinic Sync":
+                        open_app_window("http://127.0.0.1:%d/?t=%s" % (a.port, cfg["token"]))
+                        return
+                except Exception:
+                    pass
+                os._exit(0)
+        except SystemExit:
+            raise
+        except Exception:
+            pass
     try:    # already running? just open its window instead of failing on the busy port
         import urllib.request
         j = json.loads(urllib.request.urlopen("http://127.0.0.1:%d/api/ping" % a.port, timeout=2).read().decode())
@@ -1365,12 +1851,16 @@ def main():
     else:
         be = open_backend(a.mdb)
     app = App(be, State(os.path.join(HERE, "sync_state.db")), cfg["token"])
+    APPREF[0] = app
     ip = lan_ip()
     print("=" * 60)
     print(" Clinic Sync running.  Open on the phone (same Wi-Fi):")
     print("   http://%s:%d/?t=%s" % (ip, a.port, cfg["token"]))
     print(" Access database is read/written only on explicit phone sync.")
     print("=" * 60)
+    global RELAY_CFGP
+    RELAY_CFGP = cfgp
+    threading.Thread(target=relay_loop, args=(cfg["token"],), daemon=True).start()
     if a.public:
         start_tunnel(a.port, cfg["token"])
     if a.app:
